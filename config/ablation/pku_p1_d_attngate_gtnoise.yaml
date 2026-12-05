@@ -1,0 +1,77 @@
+# SSNetV2 ablation (d) Attention gate; GT + random noise, one branch
+# Dataset: PKU-MMD phase 1; temporal stride 1/1/1, window 128, 7 SSNet layers (the setting of the full model f).
+# Variants differ only in model_args.select_mode / gt_noise and in dual_lambda / dual_beta.
+# See config/ablation/README.md. Generated 2026-11-19.
+
+work_dir: ./work_dir/ablation/pkummd-p1/d_attngate_gtnoise
+phase: train
+device: [0]
+seed: 137
+print_log: true
+assume_yes: false
+debug: false
+model: model.msg3d_ssnetv2.Model
+model_args:
+  num_class: 52
+  num_point: 25
+  num_person: 2
+  num_gcn_scales: 13
+  num_g3d_scales: 6
+  graph: graph.ntu_rgb_d.AdjMatrixGraph
+  num_layers: 7
+  temporal_stride: [1, 1, 1]
+  select_mode: attn_gate
+  gt_noise: 0.5
+weights: null
+ignore_weights: []
+checkpoint: null
+feeder: feeders.pku_feeder2_per_video.Feeder
+num_worker: 4
+train_feeder_args:
+  data_dir: ./data/pkummd/Data/PKU_Skeleton_Renew
+  label_dir: ./data/pkummd/Label
+  length_dir: ./data/pkummd/Length
+  split_path: ./data/pkummd/Split/cross-subject.txt
+  window_size: 128
+  stride: 45
+  mode: train
+  yaw: 0
+  pitch: 0
+  roll: 0
+  label_agg: last
+  debug: false
+  random_choose: false
+  random_shift: false
+  random_move: false
+  normalization: false
+test_feeder_args:
+  data_dir: ./data/pkummd/Data/PKU_Skeleton_Renew
+  label_dir: ./data/pkummd/Label
+  length_dir: ./data/pkummd/Length
+  split_path: ./data/pkummd/Split/cross-subject.txt
+  window_size: 128
+  stride: 1
+  mode: val
+  yaw: 0
+  pitch: 0
+  roll: 0
+  label_agg: last
+optimizer: SGD
+base_lr: 0.005
+nesterov: true
+weight_decay: 0.0005
+step: [30, 40]
+num_epoch: 50
+start_epoch: 0
+batch_size: 16
+forward_batch_size: 8
+test_batch_size: 16
+half: false
+amp_opt_level: 1
+dual: 1
+dual_lambda: 0.0
+dual_beta: 0.0
+dual_warm: 0.15
+eval_start: 10
+eval_interval: 10
+save_interval: 1

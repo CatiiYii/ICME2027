@@ -1,0 +1,9 @@
+# Install PyTorch with CUDA first, matching the GPU driver (see https://pytorch.org):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# torch >= 1.13 is needed (torch.load(..., weights_only=False)).
+torch>=1.13
+numpy
+pyyaml
+tqdm
+tensorboardX
+# Optional, only for --half (FP16 with NVIDIA Apex): apex

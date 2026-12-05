@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Datasets (download from Kaggle into data/)
+data/
+Skeleton/
+*.7z
+*.zip
+
+# Training outputs, weights and checkpoints (too large for git)
+work_dir/
+runs/
+checkpoints&weights/
+*.pt
+*.pth
+
+# Local backups, editor settings and personal documents
+_backup_*/
+.vscode/
+.idea/
+Visualization/
+*.pdf
+*.pptx
+*.docx
+
+# Smoke-test config bound to one local machine (data on drive E:)
+config/ablation/smoke/*_cpu.yaml
