@@ -2,6 +2,7 @@ import math
 import sys
 sys.path.insert(0, '')
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -175,6 +176,23 @@ class Model(nn.Module):
         )
 
     def forward(self, x, st_prev, sched_mask=None, dual=False):
+        out = self._features(x)
+        if dual:
+            return self.ssnet(out, st_prev, sched_mask, dual=True)
+
+        logits, st_pred = self.ssnet(out, st_prev, sched_mask)
+
+        return logits, st_pred
+
+    @torch.no_grad()
+    def forward_online(self, x, make_prev):
+        """Evaluation: the backbone runs once per window instead of twice (see
+        SSNetAttDropoutFast.forward_online); same outputs as the two-call version."""
+        if self.training:   # checked before the backbone, so BatchNorm stats are never touched
+            raise RuntimeError('forward_online() is for evaluation: call model.eval() first.')
+        return self.ssnet.forward_online(self._features(x), make_prev)
+
+    def _features(self, x):
         N, C, T, V, M = x.size()
 
         x = x.permute(0, 4, 3, 1, 2).contiguous().view(N, M * V * C, T)
@@ -194,10 +212,4 @@ class Model(nn.Module):
         out = x.view(N, M, c_out, x.size(2), x.size(3))
         out = out.mean(4).mean(1)
         out = out.permute(0, 2, 1).contiguous()
-
-        if dual:
-            return self.ssnet(out, st_prev, sched_mask, dual=True)
-
-        logits, st_pred = self.ssnet(out, st_prev, sched_mask)
-
-        return logits, st_pred
+        return out

@@ -33,7 +33,7 @@ train_feeder_args:
   length_dir: ./data/pkummd-p2/Length
   split_path: ./data/pkummd-p2/Split/cross_subject_v2.txt
   window_size: 128
-  stride: 20
+  stride: 15
   mode: train
   yaw: 0
   pitch: 0
@@ -72,6 +72,6 @@ dual: 1
 dual_lambda: 1.0
 dual_beta: 1.0
 dual_warm: 0.15
-eval_start: 10
+eval_start: 30
 eval_interval: 10
 save_interval: 1

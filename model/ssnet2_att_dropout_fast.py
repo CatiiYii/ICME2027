@@ -265,6 +265,19 @@ class SSNetAttDropoutFast(nn.Module):
         return self._predict(node_stack, st_prev, T, sched_mask)
 
     @torch.no_grad()
+    def forward_online(self, x: torch.Tensor, make_prev):
+        """Online evaluation with ONE pass over the layers. Gives exactly the result of
+            _, s = self(x, None); logits, _ = self(x, make_prev(s))
+        because the distance head does not use st_prev, so s is the same in both calls."""
+        if self.training:
+            raise RuntimeError('forward_online() is for evaluation: call model.eval() first.')
+        T = x.shape[1]
+        node_stack = self._backbone(x)
+        st_pred = self.regression_head(node_stack.mean(dim=1))
+        logits, _ = self._predict(node_stack, make_prev(st_pred), T)
+        return logits, st_pred
+
+    @torch.no_grad()
     def forward_stream(self, x: torch.Tensor, window_len: int,
                        st_prev0: Optional[torch.Tensor] = None):
         _, T, _ = x.shape

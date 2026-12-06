@@ -90,7 +90,11 @@ class SpatialTemporal_MS_GCN(nn.Module):
     def forward(self, x):
         N, C, T, V = x.shape
 
-        A = self.A_scales.to(x.dtype).to(x.device) + self.A_res.to(x.dtype).to(x.device)
+        # copy the fixed graph to the GPU once (as ms_gcn.py does), not at every forward:
+        # same values, but no host->device copy and stream sync 6 times per forward pass
+        if self.A_scales.device != x.device:
+            self.A_scales = self.A_scales.to(x.device)
+        A = self.A_scales.to(x.dtype) + self.A_res.to(x.dtype).to(x.device)
 
         res = self.residual(x)
         agg = torch.einsum('vu,nctu->nctv', A, x)

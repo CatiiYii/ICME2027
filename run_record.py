@@ -8,13 +8,16 @@ Layout written by main_pku.py / main_oad.py:
             command.txt          command line, cwd, Python / PyTorch / CUDA / GPU versions
             config_input.yaml    the --config file exactly as given
             config_resolved.yaml every argument after merging config file and command line
+            config_previous_run.yaml  work_dir/config.yaml of the previous run (on resume)
+            previous_run_files/  work_dir/*.py of the previous run (on resume)
             code/                main script, utils, metrics, model/, feeders/, graph/
             sha256.txt           hash of every copied code file
             log.txt              the log of this run only
             summary.txt          written at the end: best epoch, accuracy, eval file, times
 
 A new training run (no --checkpoint) never mixes with an older one: if <work_dir> already
-holds files, it is renamed to <work_dir>__prev_<timestamp> first. Nothing is deleted.
+holds files, it is renamed to <work_dir>__prev_<timestamp> first. Nothing is deleted;
+if the rename fails the run stops and the old folder is left as it was.
 """
 import hashlib
 import os
@@ -39,8 +42,18 @@ def archive_old_work_dir(arg):
     if arg.phase != 'train' or arg.checkpoint is not None:
         return None
     wd = os.path.normpath(arg.work_dir)
-    if os.path.abspath(wd) == os.path.abspath(os.getcwd()) or wd in ('.', ''):
+    if wd in ('.', ''):
         raise ValueError('work_dir must be a sub-folder, not the current directory.')
+    wd_abs = os.path.normcase(os.path.abspath(wd))
+    for name, path in (('the current directory', os.getcwd()),
+                       ('the code directory', os.path.dirname(os.path.abspath(__file__)))):
+        path = os.path.normcase(os.path.abspath(path))
+        try:
+            inside = os.path.commonpath([path, wd_abs]) == wd_abs
+        except ValueError:                # different drives on Windows
+            inside = False
+        if inside:
+            raise ValueError(f'work_dir {wd} contains {name}; refusing to move it.')
     if not os.path.isdir(wd) or not os.listdir(wd):
         return None
     base = f'{wd}__prev_{_stamp()}'
@@ -48,7 +61,13 @@ def archive_old_work_dir(arg):
     while os.path.exists(dst):            # two archives in the same second
         dst = f'{base}_{n}'
         n += 1
-    shutil.move(wd, dst)
+    try:
+        # a plain rename: unlike shutil.move it never falls back to copy-then-delete,
+        # so a failure leaves the old run untouched
+        os.rename(wd, dst)
+    except OSError as e:
+        raise RuntimeError(f'Could not move the older run {wd} aside ({e}). Nothing was changed: '
+                           f'move or rename it yourself, or resume it with --checkpoint.') from e
     print(f'[run_record] {wd} already held an older run: moved to {dst}')
     return dst
 
@@ -114,8 +133,23 @@ def snapshot_run(arg, entry_file):
 
     if arg.config and os.path.isfile(arg.config):
         shutil.copy2(arg.config, os.path.join(run_dir, 'config_input.yaml'))
+    prev_cfg = os.path.join(arg.work_dir, 'config.yaml')
+    if os.path.isfile(prev_cfg):
+        # written by the previous run in this work_dir (e.g. the run being resumed);
+        # main_*.py overwrites it right after this snapshot
+        shutil.copy2(prev_cfg, os.path.join(run_dir, 'config_previous_run.yaml'))
     with open(os.path.join(run_dir, 'config_resolved.yaml'), 'w', encoding='utf-8') as f:
         yaml.dump(vars(arg), f)
+
+    old_py = sorted(n for n in os.listdir(arg.work_dir)
+                    if n.endswith('.py') and os.path.isfile(os.path.join(arg.work_dir, n)))
+    if old_py:
+        # main_*.py and the model file that the previous run copied into work_dir:
+        # load_model() overwrites them with the current ones right after this snapshot
+        prev_dir = os.path.join(run_dir, 'previous_run_files')
+        os.makedirs(prev_dir, exist_ok=True)
+        for n in old_py:
+            shutil.copy2(os.path.join(arg.work_dir, n), os.path.join(prev_dir, n))
 
     copied = _copy_code(entry_file, code_dir)
     with open(os.path.join(run_dir, 'sha256.txt'), 'w', encoding='utf-8') as f:

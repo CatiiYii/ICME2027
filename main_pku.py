@@ -1,6 +1,7 @@
 from __future__ import print_function
 
 import argparse
+import glob
 import inspect
 import os
 import pickle
@@ -120,6 +121,9 @@ def check_num_layers(arg):
 
 def check_ablation(arg):
     """Reject ablation settings (config/ablation/) that would silently not do what they say."""
+    if (arg.test_feeder_args or {}).get('label_agg', 'last') != 'last':
+        raise ValueError("test_feeder_args.label_agg must be 'last': every window is scored at "
+                         'its last frame, so its GT label must be the label of that frame.')
     ma = arg.model_args or {}
     noise = float(ma.get('gt_noise', 0.0) or 0.0)
     dual = int(arg.dual) == 1
@@ -147,6 +151,12 @@ def get_parser():
     parser.add_argument('--seed', type=int, default=random.randrange(200), help='random seed')
     parser.add_argument('--save-interval', type=int, default=1,
                         help='save weights + checkpoint every N epochs')
+    parser.add_argument('--keep-checkpoints', type=int, default=2,
+                        help='keep only the newest N checkpoints written by this run (0 = keep all); '
+                             'a resume needs only the latest one. Older runs\' files are never deleted')
+    parser.add_argument('--keep-all-weights', type=str2bool, default=False,
+                        help='save weights-<epoch>-<step>.pt for every epoch; by default only for '
+                             'evaluated epochs and the last one (the best epoch is always among them)')
     parser.add_argument('--eval-interval', type=int, default=1,
                         help='evaluate every N epochs')
     parser.add_argument('--eval-start', type=int, default=1,
@@ -199,8 +209,10 @@ def get_parser():
                         help="validation metric that picks best_weights.pt: 'window_acc' = "
                              "top-1 over all windows, 'action_acc' = top-1 over action windows")
     parser.add_argument('--st_prev_lag', type=int, default=1,
-                        help='training feeds the start distance of the PREVIOUS window '
-                             '(lag 1), as the online evaluation does; 0 = current window')
+                        help='lag 1: training gates with the GT distance minus one frame, (d-1)/T, '
+                             'to imitate the online evaluation, which gates with the distance '
+                             'predicted for the previous window (about (d-2)/T, one frame behind '
+                             'training: a known, documented offset); 0 = current window')
     parser.add_argument('--dual', type=int, default=0,
                         help='1 = dual-branch training: each window is classified twice '
                              '(gated by the true start distance and by the model own '
@@ -220,7 +232,8 @@ class Processor():
     def __init__(self, arg):
         self.arg = arg
         self.run_dir = None
-        self.save_arg()
+        # snapshot first: on resume it keeps a copy of the previous run's config.yaml
+        # (compared in check_resume), which save_arg() below then overwrites
         self.run_dir = snapshot_run(arg, __file__)
         if arg.phase == 'train':
             debug = bool(arg.train_feeder_args.get('debug', False) or arg.debug)
@@ -249,7 +262,17 @@ class Processor():
         self.lr = self.arg.base_lr
         self.best_acc = float('-inf')
         self.best_acc_epoch = 0
+        self.full_eval_ok = set()   # epochs whose full-metrics eval files exist (kept on resume)
+        self.ckpt_written = []      # checkpoints saved by this process, oldest first (for pruning)
+        self.ckpt_format = 2
         self.resume_checkpoint()
+        # written only now: a refused resume leaves the config.yaml and the code copies of the run
+        # it continues. A test run keeps its settings in run_record/ and leaves config.yaml (the
+        # reference of a later resume) alone.
+        if arg.phase == 'train':
+            self.save_arg()
+        shutil.copy2(self.model_file, self.arg.work_dir)
+        shutil.copy2(os.path.join('.', __file__), self.arg.work_dir)
         self.total_train_time = 0.0
         self.total_eval_time = 0.0
 
@@ -285,8 +308,7 @@ class Processor():
                            f"select_mode {ma.get('select_mode', 'attn_gate')}, "
                            f"gt_noise {ma.get('gt_noise', 0.0)}")
 
-        shutil.copy2(inspect.getfile(Model), self.arg.work_dir)
-        shutil.copy2(os.path.join('.', __file__), self.arg.work_dir)
+        self.model_file = inspect.getfile(Model)   # copied into work_dir once the run is accepted
 
         self.model = Model(**self.arg.model_args).cuda(output_device)
         self.loss = SSNetLoss(alpha=1.0, delta=0.2).cuda(output_device)
@@ -345,12 +367,14 @@ class Processor():
         if self.arg.checkpoint is not None:
             self.print_log(f'Loading optimizer states from: {self.arg.checkpoint}')
             self.optimizer.load_state_dict(
-                torch.load(self.arg.checkpoint, weights_only=False)['optimizer_states'])
+                torch.load(self.arg.checkpoint, map_location='cpu',
+                           weights_only=False)['optimizer_states'])
 
     def load_lr_scheduler(self):
         self.lr_scheduler = MultiStepLR(self.optimizer, milestones=self.arg.step, gamma=0.1)
         if self.arg.checkpoint is not None:
-            states = torch.load(self.arg.checkpoint, weights_only=False)['lr_scheduler_states']
+            states = torch.load(self.arg.checkpoint, map_location='cpu',
+                                weights_only=False)['lr_scheduler_states']
             self.lr_scheduler.load_state_dict(states)
             self.print_log(f'Loaded LR scheduler states, last epoch {states["last_epoch"]}')
 
@@ -400,12 +424,19 @@ class Processor():
     def save_states(self, states, out_folder, out_name):
         out_folder_path = os.path.join(self.arg.work_dir, out_folder)
         os.makedirs(out_folder_path, exist_ok=True)
-        torch.save(states, os.path.join(out_folder_path, out_name))
+        path = os.path.join(out_folder_path, out_name)
+        # write a temporary file, then rename it: a run killed while saving never leaves a
+        # truncated checkpoint or best_weights.pt behind
+        torch.save(states, path + '.tmp')
+        os.replace(path + '.tmp', path)
+        return path
 
     def resume_checkpoint(self):
         if self.arg.checkpoint is None:
             return
         ck = torch.load(self.arg.checkpoint, map_location='cpu', weights_only=False)
+        if self.arg.phase == 'train':
+            self.check_resume(ck)
         if 'model_states' in ck:
             if self.arg.weights is not None:
                 self.print_log("[resume] --weights given: the checkpoint's weights are ignored.")
@@ -425,17 +456,84 @@ class Processor():
         if 'best_acc' in ck:
             self.best_acc = float(ck['best_acc'])
             self.best_acc_epoch = int(ck.get('best_acc_epoch', 0))
+        # format 2 = saved after the eval of its epoch; older checkpoints were saved before it
+        self.ckpt_format = int(ck.get('format', 1))
+        wd = self.arg.work_dir
+        self.full_eval_ok = {int(e) for e in ck.get('full_eval_ok', [])
+                             if all(os.path.isfile(os.path.join(wd, n))
+                                    for n in self.eval_file_names(int(e)))}
+        if self.arg.phase == 'train' and self.best_acc_epoch > 0:
+            # weights-<best epoch>-*.pt holds the same state as best_weights.pt of that epoch: restore
+            # it, in case best_weights.pt was overwritten after this checkpoint was saved (a run killed
+            # between the eval and the checkpoint, or a resume from an older checkpoint)
+            found = glob.glob(os.path.join(wd, 'weights', f'weights-{self.best_acc_epoch}-*.pt'))
+            if len(found) == 1:
+                shutil.copy2(found[0], os.path.join(wd, 'weights', 'best_weights.pt'))
+        if self.best_acc_epoch > 0 and \
+                not os.path.isfile(os.path.join(wd, 'weights', 'best_weights.pt')):
+            raise FileNotFoundError(
+                f'[resume] the checkpoint says the best epoch is {self.best_acc_epoch}, but '
+                f'{wd}/weights/best_weights.pt is missing: copy the whole work_dir, not only '
+                'the checkpoints.')
         rng = ck.get('rng_states')
         if rng:
-            try:
-                torch.set_rng_state(rng['torch'].cpu() if hasattr(rng['torch'], 'cpu')
-                                    else rng['torch'])
-                if rng.get('cuda') is not None and torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all(rng['cuda'])
-                np.random.set_state(rng['numpy'])
-                random.setstate(rng['python'])
-            except Exception as e:
-                self.print_log(f'[resume] could not restore RNG ({e}); continuing.')
+            steps = [('torch', lambda: torch.set_rng_state(rng['torch'].cpu())),
+                     ('numpy', lambda: np.random.set_state(rng['numpy'])),
+                     ('python', lambda: random.setstate(rng['python']))]
+            if rng.get('cuda') is not None and torch.cuda.is_available():
+                n_gpu = torch.cuda.device_count()
+                steps.append(('cuda', lambda: [torch.cuda.set_rng_state(s, i)
+                                               for i, s in enumerate(rng['cuda'][:n_gpu])]))
+            for name, restore in steps:
+                try:
+                    restore()
+                except Exception as e:
+                    self.print_log(f'[resume] WARNING: {name} RNG state not restored ({e!r}): '
+                                   'the run will not follow the uninterrupted one exactly.')
+
+    # arguments that shape the training trajectory: a resumed run must use the values of the
+    # run it continues (data paths may differ between machines and are not compared)
+    RESUME_KEYS = ('model', 'model_args', 'feeder', 'train_feeder_args', 'batch_size',
+                   'forward_batch_size', 'optimizer', 'base_lr', 'step', 'weight_decay',
+                   'nesterov', 'num_epoch', 'seed', 'dual', 'dual_lambda', 'dual_beta',
+                   'dual_warm', 'st_prev_lag', 'grad_clip', 'half', 'select_by')
+
+    @staticmethod
+    def _comparable(value):
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items()
+                    if k != 'debug' and not str(k).endswith(('_dir', '_path'))}
+        if isinstance(value, tuple):
+            return list(value)
+        return value
+
+    def check_resume(self, ck):
+        """Refuse a resume that would not continue the same run (wrong --config, other data)."""
+        steps = len(self.data_loader['train'])
+        next_epoch = int(ck.get('next_epoch', 0))
+        if 'global_step' in ck and int(ck['global_step']) != next_epoch * steps:
+            raise RuntimeError(
+                f'[resume] the checkpoint has global_step {ck["global_step"]} after {next_epoch} '
+                f'epochs, but this data gives {steps} steps per epoch (= {next_epoch * steps}): '
+                'different dataset, split, stride or batch size.')
+        if int(self.arg.start_epoch) not in (0, next_epoch):
+            raise ValueError(f'[resume] --start-epoch {self.arg.start_epoch} differs from the '
+                             f"checkpoint's next epoch {next_epoch}.")
+        prev = os.path.join(self.run_dir, 'config_previous_run.yaml')
+        if not os.path.isfile(prev):
+            self.print_log('[resume] WARNING: work_dir has no config.yaml of the run being '
+                           'resumed: its settings could not be compared.')
+            return
+        with open(prev, encoding='utf-8') as f:
+            ref = yaml.load(f, Loader=yaml.FullLoader) or {}
+        diff = {k: (ref[k], getattr(self.arg, k)) for k in self.RESUME_KEYS
+                if k in ref and self._comparable(ref[k]) != self._comparable(getattr(self.arg, k))}
+        if diff:
+            lines = '\n'.join(f'  {k}: run being resumed = {a!r}, now = {b!r}'
+                              for k, (a, b) in diff.items())
+            raise RuntimeError('[resume] these settings differ from the run being resumed '
+                               f'(wrong --config or work_dir?):\n{lines}')
+        self.print_log('[resume] settings match the run being resumed.')
 
     def save_checkpoint(self, epoch, out_folder='checkpoints'):
         model_sd = OrderedDict([k.split('module.')[-1], v.cpu()]
@@ -446,6 +544,8 @@ class Processor():
                'python': random.getstate()}
         state = {'epoch': epoch,
                  'next_epoch': epoch,
+                 'format': 2,   # saved AFTER the eval of this epoch
+                 'full_eval_ok': sorted(self.full_eval_ok),
                  'global_step': int(self.global_step),
                  'best_acc': float(self.best_acc),
                  'best_acc_epoch': int(self.best_acc_epoch),
@@ -454,7 +554,19 @@ class Processor():
                  'optimizer_states': self.optimizer.state_dict(),
                  'lr_scheduler_states': self.lr_scheduler.state_dict()}
         name = f'checkpoint-{epoch}-fwbz{self.arg.forward_batch_size}-{int(self.global_step)}.pt'
-        self.save_states(state, out_folder, name)
+        self.ckpt_written.append(self.save_states(state, out_folder, name))
+        self.prune_checkpoints()
+
+    def prune_checkpoints(self):
+        """Delete all but the newest --keep-checkpoints checkpoints written by THIS process (files
+        of earlier runs, e.g. the checkpoint a run was resumed from, are never touched)."""
+        keep = int(self.arg.keep_checkpoints)
+        while keep > 0 and len(self.ckpt_written) > keep:
+            old = self.ckpt_written.pop(0)
+            try:
+                os.remove(old)
+            except OSError as e:
+                self.print_log(f'\t[warning] could not delete old checkpoint {old}: {e!r}')
 
     def save_weights(self, epoch, out_folder='weights', weights_name=None):
         weights = OrderedDict([[k.split('module.')[-1], v.cpu()]
@@ -470,7 +582,7 @@ class Processor():
             st = (st - lag / self.max_distance).clamp(min=0.0)
         return st.clamp(0.0, 1.0)
 
-    def train(self, epoch, save_model=False):
+    def train(self, epoch):
         self.synchronize_cuda()
         epoch_start_time = time.perf_counter()
         self.model.train()
@@ -479,7 +591,7 @@ class Processor():
         self.train_writer.add_scalar('epoch', epoch + 1, self.global_step)
 
         current_lr = self.optimizer.param_groups[0]['lr']
-        self.print_log(f'Training epoch: {epoch + 1}, LR: {current_lr:.4f}')
+        self.print_log(f'Training epoch: {epoch + 1}, LR: {current_lr:.6g}')
         use_dual = int(self.arg.dual) == 1
         if epoch == 0 and use_dual:
             warm_ep = max(1.0, self.arg.num_epoch * float(self.arg.dual_warm))
@@ -563,17 +675,29 @@ class Processor():
         self.print_log(f'\tClass loss: {np.mean(cls_values):.4f}, Reg loss: {np.mean(reg_values):.4f}.')
 
         self.lr_scheduler.step()
-        if save_model:
-            self.save_weights(epoch + 1)
-            self.save_checkpoint(epoch + 1)
 
         self.synchronize_cuda()
         elapsed = time.perf_counter() - epoch_start_time
         self.total_train_time += elapsed
         self.print_log(f'\tTraining epoch time: {format_duration(elapsed)} ({elapsed:.2f}s)')
 
-    def eval(self, epoch, full_metrics=True):
-        if self.arg.phase == 'train' and epoch + 1 < self.arg.eval_start:
+    def _online_prev(self, s_pred, vids_b, st_carry, prev_vid):
+        """Distance fed to each window of the batch: the prediction of the previous window,
+        carried over from the previous batch; 1/T at the first window of every video."""
+        sp = s_pred.detach().reshape(-1)
+        prev = torch.empty_like(sp)
+        prev[1:] = sp[:-1]
+        prev[0] = 0.0 if st_carry is None else st_carry
+        v = torch.as_tensor(vids_b, device=sp.device)
+        new_vid = torch.ones_like(v, dtype=torch.bool)
+        new_vid[1:] = v[1:] != v[:-1]
+        new_vid[0] = (prev_vid is None) or (int(v[0]) != prev_vid)
+        prev = torch.where(new_vid, torch.full_like(prev, 1.0 / self.max_distance), prev)
+        return prev.reshape(-1, 1)
+
+    def eval(self, epoch, full_metrics=True, force=False):
+        """force=True: the final evaluation; it always runs and any error in it is raised."""
+        if not force and self.arg.phase == 'train' and epoch + 1 < self.arg.eval_start:
             return
         self.synchronize_cuda()
         eval_start_time = time.perf_counter()
@@ -583,6 +707,7 @@ class Processor():
         with torch.no_grad():
             self.model = self.model.cuda(self.output_device)
             self.model.eval()
+            net = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
             self.print_log(f'Eval epoch: {epoch + 1}')
 
             loss_values, score_batches = [], []
@@ -601,32 +726,31 @@ class Processor():
                 distance_norm = distance / self.max_distance
                 vids_b = dataset.window_to_video_idx[index.cpu().numpy()]
 
-                _, s_pred = self.model(data, None)
-                sp = s_pred.detach().reshape(-1)
-                prev = torch.empty_like(sp)
-                prev[1:] = sp[:-1]
-                prev[0] = 0.0 if st_carry is None else st_carry
-                v = torch.as_tensor(vids_b, device=sp.device)
-                new_vid = torch.ones_like(v, dtype=torch.bool)
-                new_vid[1:] = v[1:] != v[:-1]
-                new_vid[0] = (prev_vid is None) or (int(v[0]) != prev_vid)
-                prev = torch.where(new_vid, torch.full_like(prev, 1.0 / self.max_distance), prev)
-                output, _ = self.model(data, prev.reshape(-1, 1))
-                st_carry = sp[-1].clone()
+                # online gating: window i uses the distance predicted for window i-1 of the same
+                # video (1/T at a video start). One backbone pass gives both s_pred and the
+                # gated output: identical to calling the model twice, at half the cost.
+                output, s_pred = net.forward_online(
+                    data, lambda s: self._online_prev(s, vids_b, st_carry, prev_vid))
+                st_carry = s_pred.reshape(-1)[-1].clone()
                 prev_vid = int(vids_b[-1])
 
                 if full_metrics:
                     conf, class_pred = torch.softmax(output, dim=1).max(dim=1)
+                    # one device->host copy per batch instead of one per window
+                    idx_l = index.reshape(-1).cpu().tolist()
+                    pred_l = class_pred.cpu().tolist()
+                    conf_l = conf.cpu().tolist()
+                    gt_l = label.reshape(-1).cpu().tolist()
                     for i in range(data.size(0)):
-                        window_idx = index[i].item()
+                        window_idx = int(idx_l[i])
                         frame = (int(endpoint_map[window_idx]) if endpoint_map is not None
                                  else window_idx + int(self.max_distance) - 1)
                         vid = int(dataset.window_to_video_idx[window_idx])
-                        l_p.append(class_pred[i].item())
+                        l_p.append(int(pred_l[i]))
                         i_p.append(frame)
-                        c_p.append(conf[i].item())
+                        c_p.append(float(conf_l[i]))
                         v_p.append(vid)
-                        l_t.append(label[i].item())
+                        l_t.append(int(gt_l[i]))
                         i_t.append(frame)
                         v_t.append(vid)
 
@@ -656,12 +780,21 @@ class Processor():
                 self.save_weights(epoch + 1, weights_name='best_weights.pt')
                 self.print_log(f'Saved best weights at epoch {epoch + 1}, '
                                f'{sel_name}: {sel_metric:.4f}')
-            if self.arg.phase == 'train':
+            if self.arg.phase == 'train' and not force:
                 self.val_writer.add_scalar('loss', loss, self.global_step)
                 self.val_writer.add_scalar('acc', accuracy, self.global_step)
 
             if full_metrics:
-                self.report_metrics(epoch, l_p, i_p, c_p, v_p, l_t, i_t, v_t)
+                try:
+                    self.report_metrics(epoch, l_p, i_p, c_p, v_p, l_t, i_t, v_t)
+                    self.full_eval_ok.add(epoch + 1)
+                except Exception as e:
+                    # during training a failure here must not kill a multi-day run:
+                    # the final evaluation (force=True) retries and raises
+                    if force or self.arg.phase != 'train':
+                        raise
+                    self.print_log(f'\t[warning] full metrics of epoch {epoch + 1} failed: {e!r}. '
+                                   f'Training continues; the final evaluation will retry.')
 
         self.synchronize_cuda()
         elapsed = time.perf_counter() - eval_start_time
@@ -670,7 +803,23 @@ class Processor():
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    @staticmethod
+    def eval_file_names(epoch_1based):
+        """Files written by a full-metrics eval of that epoch (1-based)."""
+        return (f'eval_AP_epoch{epoch_1based}.txt', f'eval_frames_epoch{epoch_1based}.npz')
+
     def report_metrics(self, epoch, l_p, i_p, c_p, v_p, l_t, i_t, v_t):
+        # per-frame predictions and confidences first, so they are kept even if the metric code
+        # fails (the eval_AP file keeps only one mean confidence per segment); they let the
+        # correction step be re-run causally without a new eval
+        frames_path = os.path.join(self.arg.work_dir, self.eval_file_names(epoch + 1)[1])
+        np.savez_compressed(frames_path,
+                            video=np.asarray(v_p, dtype=np.int64),
+                            frame=np.asarray(i_p, dtype=np.int64),
+                            pred=np.asarray(l_p, dtype=np.int64),
+                            conf=np.asarray(c_p, dtype=np.float32),
+                            gt=np.asarray(l_t, dtype=np.int64))
+
         pred_by_vid = defaultdict(lambda: ([], [], []))
         gt_by_vid = defaultdict(lambda: ([], []))
         for lab, ix, cf, vid in zip(l_p, i_p, c_p, v_p):
@@ -696,8 +845,8 @@ class Processor():
             res, 'PKU-MMD metrics (raw model output, no post-processing)')
         self.print_log('\n' + report)
 
-        path = os.path.join(self.arg.work_dir, f'eval_AP_epoch{epoch + 1}.txt')
-        with open(path, 'w') as f_ap:
+        path = os.path.join(self.arg.work_dir, self.eval_file_names(epoch + 1)[0])
+        with open(path, 'w', encoding='utf-8') as f_ap:
             f_ap.write(f'Evaluation of {self.arg.work_dir}, epoch {epoch + 1}\n')
             f_ap.write(f'Total proposals: {len(lst)}, Total ground: {len(ground)}\n\n')
             f_ap.write(report + '\n\n')
@@ -709,7 +858,7 @@ class Processor():
             f_ap.write('\n\nper_video_start\n')
             f_ap.write(repr(per_video_dump))
             f_ap.write('\nper_video_end\n')
-        self.print_log(f'\tEval file: {path}')
+        self.print_log(f'\tEval files: {path}, {frames_path}')
 
     def start(self):
         if self.arg.phase == 'train':
@@ -717,22 +866,54 @@ class Processor():
             if not (self.arg.checkpoint is not None and self.global_step):
                 self.global_step = int(self.arg.start_epoch * len(self.data_loader['train']))
 
+            e = int(self.arg.start_epoch)
+            if self.arg.checkpoint is not None and self.ckpt_format < 2 and e > 0 and \
+                    all(os.path.isfile(os.path.join(self.arg.work_dir, n))
+                        for n in self.eval_file_names(e)):
+                # the eval files of that epoch exist: it was evaluated before this checkpoint was saved
+                self.full_eval_ok.add(e)
+            elif self.arg.checkpoint is not None and self.ckpt_format < 2 and e > 0 and \
+                    e >= self.arg.eval_start and \
+                    (e % self.arg.eval_interval == 0 or e == self.arg.num_epoch):
+                # an older version saved the checkpoint BEFORE this epoch's eval
+                self.print_log(f'[resume] checkpoint of an older version, saved before the '
+                               f'evaluation of epoch {e}: running that evaluation now.')
+                self.eval(e - 1, full_metrics=True)
+
             for epoch in range(self.arg.start_epoch, self.arg.num_epoch):
                 last = (epoch + 1 == self.arg.num_epoch)
                 save_model = ((epoch + 1) % self.arg.save_interval == 0) or last
-                self.train(epoch, save_model=save_model)
-                if (epoch + 1) >= self.arg.eval_start and \
-                        ((epoch + 1) % self.arg.eval_interval == 0 or last):
-                    self.eval(epoch, full_metrics=False)
+                self.train(epoch)
+                evaluated = (epoch + 1) >= self.arg.eval_start and \
+                    ((epoch + 1) % self.arg.eval_interval == 0 or last)
+                if evaluated:
+                    # full metrics at every scheduled eval: the eval files of the best epoch then
+                    # exist already and the final re-evaluation (about 2 h on PKU P1) is skipped
+                    self.eval(epoch, full_metrics=True)
+                # saved AFTER this epoch's eval, so a resumed run keeps the best epoch found so far
+                if save_model:
+                    # per-epoch weights only where they can matter (disk space on the training
+                    # machines): evaluated epochs, which include the best one, and the last epoch
+                    if evaluated or last or self.arg.keep_all_weights:
+                        self.save_weights(epoch + 1)
+                    self.save_checkpoint(epoch + 1)
 
+            if self.best_acc_epoch <= 0:
+                raise RuntimeError('No evaluation chose a best epoch: check eval_start, '
+                                   'eval_interval and num_epoch.')
             best_path = os.path.join(self.arg.work_dir, 'weights', 'best_weights.pt')
-            best_weights = torch.load(best_path, map_location=f'cuda:{self.output_device}',
-                                      weights_only=False)
-            if isinstance(self.model, nn.DataParallel):
-                best_weights = OrderedDict((f'module.{k}', v) for k, v in best_weights.items())
-            self.model.load_state_dict(best_weights)
-            self.print_log(f'Running final evaluation using best epoch: {self.best_acc_epoch}')
-            self.eval(self.best_acc_epoch - 1, full_metrics=True)
+            if self.best_acc_epoch in self.full_eval_ok:
+                self.print_log(f'Best epoch {self.best_acc_epoch} was already evaluated with full '
+                               f'metrics in this run: no final re-evaluation needed.')
+            else:
+                # e.g. the best epoch was evaluated before a resume, or its full metrics failed
+                best_weights = torch.load(best_path, map_location=f'cuda:{self.output_device}',
+                                          weights_only=False)
+                if isinstance(self.model, nn.DataParallel):
+                    best_weights = OrderedDict((f'module.{k}', v) for k, v in best_weights.items())
+                self.model.load_state_dict(best_weights)
+                self.print_log(f'Running final evaluation using best epoch: {self.best_acc_epoch}')
+                self.eval(self.best_acc_epoch - 1, full_metrics=True, force=True)
 
             sel = ('val action-only top-1' if self.arg.select_by == 'action_acc'
                    else 'val window top-1')
@@ -748,7 +929,8 @@ class Processor():
                 f'best epoch: {self.best_acc_epoch}',
                 f'best accuracy: {self.best_acc} (selected by {sel})',
                 f'best weights: {best_path}',
-                f'eval file: eval_AP_epoch{self.best_acc_epoch}.txt',
+                f'eval files: eval_AP_epoch{self.best_acc_epoch}.txt, '
+                f'eval_frames_epoch{self.best_acc_epoch}.npz',
                 f'train time: {format_duration(self.total_train_time)}',
                 f'eval time: {format_duration(self.total_eval_time)}'])
 
@@ -761,7 +943,7 @@ class Processor():
             self.print_log(f'Done. Evaluation time: {format_duration(self.total_eval_time)}')
             write_summary(self.run_dir, [
                 f'weights: {self.arg.weights}',
-                'eval file: eval_AP_epoch1.txt',
+                'eval files: eval_AP_epoch1.txt, eval_frames_epoch1.npz',
                 f'eval time: {format_duration(self.total_eval_time)}'])
 
 
@@ -769,7 +951,7 @@ def main():
     parser = get_parser()
     p = parser.parse_args()
     if p.config is not None:
-        with open(p.config, 'r') as f:
+        with open(p.config, 'r', encoding='utf-8-sig') as f:   # -sig: also a file saved with a BOM
             default_arg = yaml.load(f, Loader=yaml.SafeLoader)
         key = vars(p).keys()
         for k in default_arg.keys():
@@ -780,6 +962,15 @@ def main():
     arg = parser.parse_args()
     check_num_layers(arg)
     check_ablation(arg)
+    if arg.phase == 'train':
+        if int(arg.eval_interval) < 1 or int(arg.save_interval) < 1:
+            raise ValueError('eval_interval and save_interval must be >= 1.')
+        if int(arg.eval_start) > int(arg.num_epoch):
+            raise ValueError(f'eval_start = {arg.eval_start} > num_epoch = {arg.num_epoch}: '
+                             'no epoch would be evaluated.')
+    if arg.half and int(arg.amp_opt_level) != 1:
+        raise ValueError('--half needs amp_opt_level 1: the evaluation (forward_online) bypasses the '
+                         'input casts that apex adds to forward() at levels 2 and 3.')
     init_seed(arg.seed)
     archive_old_work_dir(arg)
     processor = Processor(arg)

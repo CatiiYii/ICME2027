@@ -72,6 +72,6 @@ dual: 1
 dual_lambda: 0.0
 dual_beta: 0.0
 dual_warm: 0.15
-eval_start: 10
+eval_start: 30
 eval_interval: 10
 save_interval: 1
